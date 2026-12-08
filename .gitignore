@@ -8,3 +8,4 @@ __pycache__/
 /image/
 /autoDownload.egg-info/
 /.VSCodeCounter/
+*.egg-info/
