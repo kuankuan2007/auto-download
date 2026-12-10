@@ -1,3 +1,7 @@
 {
-    "python-envs.defaultEnvManager": "ms-python.python:venv"
+    "python-envs.defaultEnvManager": "ms-python.python:venv",
+    "chat.tools.terminal.autoApprove": {
+      ".\\.venv\\Scripts\\python.exe -m pytest": true,
+      ".\\.venv\\Scripts\\python.exe -m pylint": true
+    }
 }

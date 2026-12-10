@@ -8,7 +8,7 @@ description = "A simple, efficient, general-purpose Python multithreaded downloa
 authors = [{ name = "kuankuan", email = "2163826131@qq.com" }]
 readme = "README.md"
 license = "MulanPSL-2.0"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dynamic = ["version"]
 
 classifiers = [
@@ -16,7 +16,12 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Operating System :: Microsoft :: Windows",
@@ -32,6 +37,9 @@ dependencies = [
 ]
 license-files = ["LICENSE"]
 
+[project.optional-dependencies]
+dev = ["pytest>=7", "pylint>=3"]
+
 [project.urls]
 Repository = "https://github.com/kuankuan2007/do-folder"
 Issues = "https://github.com/kuankuan2007/do-folder/issues"
@@ -42,3 +50,12 @@ auto-download = "auto_download.__main__:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "auto_download.__pkginfo__.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.pylint.main]
+ignore = ["_old"]
+
+[tool.pylint.messages_control]
+disable = ["C", "R", "protected-access", "broad-exception-caught", "global-statement", "redefined-outer-name"]

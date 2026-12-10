@@ -1,103 +1,134 @@
 # auto-download
 
-A simple, efficient, general-purpose Python multithreaded download library.
+An asynchronous, interface-based downloader for Python 3.10 and later.
+The 0.2 API is different from the legacy implementation in `auto_download._old`.
 
 ## Installation
 
 ```bash
-pip install autoDownload
+pip install auto-download
 ```
 
-## Usage
-
-### Basic Usage
-
-#### In Program
+## Python API
 
 ```python
-import autoDownload
+from pathlib import Path
+import auto_download as ad
 
-taskConfig = autoDownload.TaskConfig(
-    url='https://example.com/', # download url
-    file='example.zip', # save path
-    method='GET', # download method, default is 'GET'
-    headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.142.86 Safari/537.36'}, # download headers, default is {}
-    **kwargs
-)
-
-# It will block the current thread until it completes
-autoDownload.request(taskConfig)
-
-# It will return an awaitable object (see https://docs.python.org/3.13/library/asyncio-task.html#awaitables), which is useful in asynchronous programming
-autoDownload.asyncRequest(taskConfig)
-
-# It will return nothing, and when it completes, the callback function will be called. This is useful in functional programming
-autoDownload.callbackRequest(taskConfig, callback)
-
+request = ad.DownloadTaskRequest("https://example.com/file.zip", Path("file.zip"))
+result = ad.request(request, max_retries=2, timeout=30.0)
+print(result.path, result.bytes_written)
+ad.shutdown()
 ```
 
-#### In Command Line
+`await ad.asyncRequest(request)` provides the asynchronous equivalent.
+`ad.callbackRequest(request, callback)` returns a `DownloadTask` and calls
+`callback(task)` once at completion. `ad.rawRequest(request)` also returns a
+task immediately. Call `task.result(timeout)` or `await task.wait()` to obtain
+the result or raise the download error. `task.done`, `task.status`,
+`task.event`, `task.addListener(callback)`, and `task.cancel()` provide polling,
+thread waiting, notification, and cancellation. The `threading.Event` signals
+every terminal state, not just success. Listeners execute on callback threads.
+The underlying `task.task` belongs to the session's event loop; use `wait()`
+instead of awaiting it from another loop. Cancelling a waiter does not cancel
+the download. Synchronous waiting must not run on an event loop thread.
+
+## Session And Progress
+
+```python
+import httpx
+import auto_download as ad
+
+options = ad.DownloadOptions(
+    max_retries=3,
+    timeout=httpx.Timeout(30.0, connect=5.0),
+    max_connections=4,
+    min_part_size=4 * 1024 * 1024,
+)
+with ad.RichProgressView(show_parts=True) as view:
+    components = ad.DownloadComponents(progress_view=view)
+    with ad.DownloadSession(options=options, components=components) as session:
+        result = session.request(request, timeout=None)
+```
+
+Per-request `options`, `max_retries`, `timeout`, and `components` override
+session defaults. `max_retries` and `timeout` can also be passed directly to
+`DownloadSession`. Timeout accepts HTTPX `Timeout` objects, numbers, tuples,
+or `None`; `None` disables HTTPX timeouts. `max_retries=None` retries requests
+indefinitely. Like the legacy version, retries also apply to POST and other
+methods and may repeat side effects; use `max_retries=0` when this is unsafe.
+A session shares a connection limit across its tasks,
+configured by `max_total_connections` (default: the session's
+`options.max_connections`); `max_connections` limits each individual task.
+Inject a custom
+`HttpClient`, `DownloadStrategy`, `TempFileManagerBase`, `ProgressView`, or
+`progress_factory` through `DownloadComponents`. Injected resources are owned
+and closed by the caller; session-created resources are closed by the session.
+For asynchronous code use `async with DownloadSession(...)` and `await
+session.asyncRequest(request)`. Closing a session cancels active downloads and
+waits for cleanup. The module-level default session is lazily created and can
+be closed with `shutdown()`.
+
+HTTP interfaces are in `auto_download.clint.define`; `HttpxClient` is in
+`auto_download.clint.httpd`. Temporary storage interfaces are exported by
+`auto_download.tempfile`. A session owns one background event loop and can
+run multiple tasks; each task owns its subtasks and progress model.
+`DownloadTaskRequest` supports raw `body`, form `data`, and an optional
+`status_checker(subtask, response)` that returns `None` to accept a response
+or an exception to reject and retry it. To configure proxies, TLS verification,
+or client certificates, inject an `HttpxClient` wrapping an appropriately
+configured `httpx.AsyncClient` and close that client after the session.
+
+Each task has a `Progress` and each subtask has a `ProgressTask`; snapshots
+contain effective bytes, recent speed and integer retry counts. Idle connections
+split the largest eligible remaining range, subject to `min_part_size`.
+Range retries retain completed bytes; single-stream retries restart the stream.
+Range support is probed when necessary, and unsupported ranges fall back to a
+single stream. If the server supplies no strong ETag or Last-Modified header,
+same-length resource changes during a multi-range download cannot be detected.
+Existing targets
+are protected unless `overwrite=True`; the destination directory must already
+exist. Temporary files are created on the destination filesystem. Atomic
+non-overwriting publication requires hard-link support on that filesystem. No
+resume across process restarts is currently provided.
+
+Custom temporary stores may enable dynamic splitting by setting
+`supports_ordered_commit = True` and implementing `commit_parts(indices, overwrite)`
+to merge part indices in the specified order. Stores without this capability
+continue to use the original fixed-part commit contract.
+
+## Command Line
 
 ```bash
-auto-download [-h] [-f FILE] [-m MAX] [-r RETRY] [-H HEADER] Url
+auto-download https://example.com/file.zip -f file.zip -m 4 -r 3
+auto-download https://example.com/file.zip --log-file download.log --file-log-level DEBUG --console-log-level INFO
+auto-download --help
 ```
 
-For more information, see:
+The Python library uses standard `auto_download` loggers and does not install
+handlers or configure logging. Configure that logger in the host application
+to receive session and download events. INFO records include probing, parts,
+splitting and merging; WARNING records identify important recoveries such as
+retries and fallback. DEBUG includes diagnostic request and failure details.
+
+The CLI appends detailed INFO logs to `./auto-download.log` and displays
+WARNING and above on the console by default. `--log-file`, `--file-log-level`,
+and `--console-log-level` configure these independently; levels are DEBUG,
+INFO, WARNING, ERROR and CRITICAL. `--quiet` hides progress, not logs.
+`--rich-traceback` displays complete exception tracebacks on the console.
+Unexpected failures report the log location and the DEBUG option. Logs can
+contain sensitive exception details; review them before sharing.
+Exit codes are 0 for success, 1 for failure, 2 for invalid arguments, and 130
+for Ctrl+C (active downloads are cancelled and cleaned up).
+
+## Development
 
 ```bash
-auto-download -h
-```
-
-### Advanced Usage
-
-#### Customize how tasks are waiting
-
-```python
-
-# It will return a TaskResult object.
-res=autoDownload.rawRequest(taskConfig)
-
-# res.event is a threading.Event object, which can be used to wait for the task to complete.
-res.event.wait()
-
-# res.ok is a bool object, which indicates whether the task was successful.
-if res.ok:
-    # res.task is a autoDownload.download.Task object, which is the main controller for the task.
-    print(f"Task{res.task.identity} completed successfully!")
-
-else:
-    # res.err is a TaskError object, which indicates the reason for the failure.
-    raise res.err
-
-```
-
-### Customize the threading pool or the adapter
-
-```python
-
-# You can customize almost everything in the threading pool or the adapter
-adapter=autoDownload.adapters.Adapter()
-pool=autoDownload.pools.Pool(maxThread=10, adapter=adapter)
-unit=autoDownload.unit.Unit(pool)
-
-unit.request(taskConfig)
-```
-
-### Show the progress of the download in the command line
-
-```python
-progress=autoDownload.progress.DownloadProgress(
-    task1, task2, task3,
-    showTotal=True, # show the total progress
-    showParts=True, # show the progress of each part
-    showMerge=True, # show the progress of the merge
-)
-with progress:
-    while True:
-        progress.refresh()
-        time.sleep(0.5)
+uv sync --extra dev
+uv run pytest
+uv run pylint src/auto_download tests
 ```
 
 ## License
 
-The Project is released under the [Mulan Public License 2.0](./LICENSE).
+[Mulan Public License 2.0](./LICENSE).
