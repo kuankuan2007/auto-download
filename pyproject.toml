@@ -53,6 +53,7 @@ version = { attr = "auto_download.__pkginfo__.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["large: large disk and throttled-network business integration tests"]
 
 [tool.pylint.main]
 ignore = ["_old"]

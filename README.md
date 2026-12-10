@@ -129,6 +129,19 @@ uv run pytest
 uv run pylint src/auto_download tests
 ```
 
+End-to-end tests generate random files and verify their SHA-256 after download.
+The regular suite covers 8 B, 8 KiB and 8 MiB files, including non-rangeable
+8 KiB and 8 MiB responses. The 800 MiB and 8 GiB throttled-network cases are
+opt-in and require enough temporary disk space for both source and destination:
+
+```powershell
+$env:AUTO_DOWNLOAD_RUN_LARGE_TESTS = "1"
+uv run pytest tests/test_business_download.py -m large
+```
+
+The local server limits each response connection to 128 MiB/s and adds up to
+0.5 ms of random jitter after each 1 MiB chunk.
+
 ## License
 
 [Mulan Public License 2.0](./LICENSE).

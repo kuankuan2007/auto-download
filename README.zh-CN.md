@@ -108,6 +108,17 @@ uv run pytest
 uv run pylint src/auto_download tests
 ```
 
+端到端测试会生成随机文件，并在下载后校验 SHA-256。普通测试覆盖 8 B、8 KiB、
+8 MiB，以及不支持分片的 8 KiB 和 8 MiB 响应。800 MiB 和 8 GiB 限速网络测试需显式启用，
+并确保临时目录有足够空间同时存放源文件与下载文件：
+
+```powershell
+$env:AUTO_DOWNLOAD_RUN_LARGE_TESTS = "1"
+uv run pytest tests/test_business_download.py -m large
+```
+
+本地服务器对每个响应连接限速为 128 MiB/s，并在每个 1 MiB 数据块后加入最多 0.5 ms 的随机抖动。
+
 ## 许可证
 
 [Mulan Public License 2.0](./LICENSE)。
