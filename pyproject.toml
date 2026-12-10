@@ -23,7 +23,13 @@ classifiers = [
     "Typing :: Typed",
 ]
 keywords = ["download", "http", "thread"]
-dependencies = ["requests", "rich", "exceptiongroup", "Deprecated"]
+dependencies = [
+    "requests",
+    "rich",
+    "exceptiongroup",
+    "Deprecated",
+    "httpx>=0.28.1",
+]
 license-files = ["LICENSE"]
 
 [project.urls]
