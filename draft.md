@@ -4,7 +4,7 @@
 
 - `DownloadEngine` 管理 Task 执行槽、任务生命周期并为每个 Task 创建 Scheduler；每个 `DownloadScheduler` 只服务一个 Task。
 - Session 共享 HTTP 客户端、事件循环、任务并发及总连接上限。Engine/Scheduler 获取连接时使用 lease；所有终态路径都释放 lease。
-- 一次物理 HTTP 请求对应一个 `DownloadAttempt`；逻辑范围由 `DownloadSubTask` 表示。Attempt 关联当前承担其已下载数据的逻辑 Part，并独立保存该物理请求实际请求的 Range 字段。普通 Part 拆分恢复时，若已有下载进度，前缀 Part 替换原 SubTask，并替换相关既有 Attempt 的 Part 关联；Attempt 记录本身不复制或重建，原请求 Range 等物理请求事实保持不变，尾段由新逻辑 Part 和新 Attempt 承担。
+- 一次物理 HTTP 请求对应一个 `DownloadAttempt`；逻辑范围由 `DownloadSubTask` 表示。Attempt 保留不可变的请求时 Part/range 快照，以及单独的当前数据归属 Part 关联。普通 Part 拆分恢复时，若已有下载进度，前缀 Part 替换原 SubTask，并成为相关既有 Attempt 的当前 Part 关联；Attempt 不复制或重建，其请求时携带的 Range 及对应 Part 快照保持不变；未完成尾段由新逻辑 Part 和新 Attempt 承担。
 - `DownloadTask` 持有 `PartCommitter` 和 `OutputWriterBase`。所有 Part 均通过绑定 Part 元数据的 `Awaitable[Reader]` 提交给 PartCommitter。Part-0 使用专用 TempFile 实现：任务初始化时以偏移 0 提交绑定 `[0, x)` Part 的 Reader awaitable；其 Reader 是初始 GET 的 live 下载流。该特殊 TempFile 抹平 Part-0 的管线差异，PartCommitter 按通用 Part Reader 处理。
 - RecoveryPolicy 只根据不可变事件/快照建议恢复动作；Scheduler 检查预算、安全边界、请求队列及状态后执行。RecoveryPolicy 不接触活的请求、流、TempFile、OutputWriter、lease 或 Task。每个 Task 的 Scheduler 持有该 Task 专属的 Policy 实例。
 - 普通 TempFile reader 使用 `Awaitable[AsyncReadableIO]`；同步文件操作经异步 adapter/executor 执行。
@@ -14,7 +14,7 @@
 - 首 GET 始终不带 Range；HEAD 模式是在 HEAD 后仍发不带 Range 的 GET。
 - 默认 GET 在首次分片确认前持续下载，不因估计边界暂停或丢弃数据；Part-0 专用 TempFile 使用有界 live reader 提供自然背压。
 - Range 能力确认、控制 Attempt、候选 Part-1、Part-0 seal offset 和普通数据 SubTask 的职责分开。所有 Part（包括 Part-0）都通过绑定 Part 元数据的 Reader 进入 PartCommitter；Part-0 使用专用 TempFile，Reader 内容是初始 GET 下载流。候选数据只有在协议头、范围、资源一致性及实际分片边界校验通过后才归属 SubTask。
-- 若 HEAD 已明确确认支持 Range，发送不带 Range 的初始 GET 后直接规划并启动初始分片；若初始 GET 响应头已明确确认支持 Range，也直接启动初始分片。两种情况下 Part-1 都是数据请求而非探测请求，各个范围按既定边界分别下载；Part-0 专用 TempFile 在分片计划边界结束其 Reader，边界跨越网络 chunk 时只将边界前缀纳入 Part-0，chunk 尾部由对应 Range Part 提供，确保无重叠、无缺口。不得为已知支持的 Range 再套用“候选 Part-1 迟到后重新首次分片”的探测流程。
+- 若 HEAD 已明确确认支持 Range，发送不带 Range 的初始 GET 后直接规划并启动初始分片；Part-0 仍使用专用 live Reader 直通 PartCommitter 和 OutputWriter，其他范围作为普通数据 Part 下载到普通 TempFile。若初始 GET 响应头已明确确认支持 Range，也直接启动初始分片。两种情况下 Part-1 都是数据请求而非探测请求，各个范围按既定边界分别下载；Part-0 专用 TempFile 在分片计划边界结束其 Reader，边界跨越网络 chunk 时只将边界前缀纳入 Part-0，chunk 尾部由对应 Range Part 提供，确保无重叠、无缺口。不得为已知支持的 Range 再套用“候选 Part-1 迟到后重新首次分片”的探测流程。
 - 只有 Range 能力仍未知、必须由 Part-1 承担确认任务时，才使用探测候选规则：Part-0 计划边界在当前进度之外额外预留约 1 秒的单流下载量，由 `part0_boundary_safety_seconds` 表达。Part-1 响应头尚未到达时，Part-0 不因候选起点或计划边界而停止；有效响应头先于 Part-0 到达候选边界时，Part-0 继续下载，直到在候选请求起始偏移处精确 seal。
 - 若承担探测任务的 Part-1 响应头到达时 Part-0 已超过候选起始偏移，该候选已过期：立即关闭/取消候选响应，不接纳其 body，也不回退或丢弃 Part-0 数据。若响应头确认 Range 可用，保留能力事实，以当前 Part-0 进度重新执行首次分片规划并按新边界发起后续范围请求；若 Range 被拒绝或忽略，则不再分片，保留原始 Part-0 Reader 直至自然 EOF。此过期重规划分支只适用于承担嗅探任务的候选 Part-1；HEAD 或初始 GET 已确认支持 Range 时，Part-1 是正常数据 Part，按初始范围计划下载。
 - 初始 GET Attempt 不执行 Range 续接。中断后先 drain pipe 已接纳尾部；支持 Range 时从更新后的 OutputWriter 位置创建普通剩余 Part，不支持时可用新完整 GET 跳过已输出前缀。
@@ -28,6 +28,7 @@
 - Session 的 `retry` 配置以 `NORMAL` 为缺省 preset，再应用其显式字段。
 - Request 未提供 `retry` 时继承 Session 的归一化配置；Request 只提供具体字段时，仅覆盖相同字段。
 - Request 显式指定 preset 时，以该 preset 完整展开作为 Request 基线，再应用 Request 显式字段；未指定字段不继承 Session 旧值。
+- 部分配置中未出现的字段表示继承其配置基线；`max_no_progress_seconds` 显式为 `0` 或 `None` 时都表示关闭停滞检测，二者都不是继承标记。调用方若要继承该字段，必须省略它。
 - Session 保存未经冻结的 RetryConfig 输入；Task 创建时完成归并、运行时校验并解析为 frozen `ResolvedRetryConfig`，后台 Task 不读取调用方之后修改的原始 dict。
 - 大版本重构不保留旧 `max_retries` 的兼容映射。
 
@@ -47,11 +48,12 @@
 | `max_no_progress_seconds` | 0 | 15 | 30 | 90 | 180 | `None` |
 | `total_timeout_seconds` | `None` | 300 | 1800 | 7200 | 21600 | `None` |
 
+- 以上预算表给出 preset 的值；字段由 preset 明确展开时，`max_no_progress_seconds=None` 表示关闭停滞检测。部分字段配置中若省略该字段，才继承所选基线值。
 - `NO_RETRY` 下，任何需要恢复的失败使整个 Task 失败，并取消/关闭其余活动请求；正常成功流程所需请求不属于恢复 Attempt，不因此被禁止。
 - `UNLIMITED` 不设置默认重试次数和总期限上限；调用方显式设置的 `total_timeout_seconds` 仍有效。取消、协议/资源完整性错误和本地输出故障始终终止。
 - 中断窗口按逻辑 Part lineage 统计。每个需要恢复的传输中断 Attempt 在失败时计数一次，而不是按 RecoveryAction 数量计数；连接/响应头/body 阶段的可恢复传输中断和传输短读计入，协议完整性错误、本地 I/O 错误及用户取消不计入。滑动窗口使用单调时钟，统计区间为 `(now - interruption_window_seconds, now]`；成功 Attempt 不清空历史，事件只随窗口自然过期。Part 拆分产生的子 Part 继承同一 lineage 的窗口历史，避免拆分重置预算。
-- 控制请求同时受类别预算和所有控制请求共享的总预算约束；一次控制请求恢复只有在对应类别预算与共享总预算都允许时才可执行。类别预算分别按 HEAD 与 Range 能力确认请求统计；共享总预算汇总所有控制类别的额外恢复 Attempt。正常流程中有意发起的请求不消耗恢复预算。
-- `max_no_progress_seconds` 为 `0` 或 `None` 均表示关闭停滞检测；正数表示无有效进展达到该时长后由 Scheduler 产生停滞事件。预设表中的 `None` 同样表示关闭。
+- 控制请求预算分两级：HEAD 与 Range 能力确认分别使用各自类别上限，所有控制类别还可共用总上限。各 preset 均将总控制请求重试上限显式设为 `None`（不限制）；调用方仍可通过具体配置字段设置共享总上限。正常流程中有意发起的请求不消耗恢复预算；恢复请求只有在对应类别预算与共享总预算都允许时才可执行。
+- `max_no_progress_seconds` 显式为 `0` 或 `None` 均表示关闭停滞检测；正数表示无有效进展达到该时长后由 Scheduler 产生停滞事件。预设中的 `None` 同样表示关闭；部分配置省略该字段才表示从 preset/Session 基线继承。
 
 ### 1.3 RecoveryPolicy 与 Scheduler 分工
 
@@ -60,15 +62,16 @@
 - `DefaultRecoveryPolicy` 使用归一化的 RetryConfig 与六档 RetryPreset：`NO_RETRY`、`CONSERVATIVE`、`NORMAL`、`RESILIENT`、`VERY_RESILIENT`、`UNLIMITED`；默认 preset 为 `NORMAL`。Session 未指定时以 `NORMAL` 展开，再应用显式字段。Request 未指定 preset 而只给配置字段时，仅覆盖 Session 已归一化配置中的对应字段；Request 显式指定 preset 时，以该 preset 完整展开作为 Request 基线，再应用同一 Request 的显式字段，未指定字段不继承 Session 的旧值。
 - Session 保存未冻结的 RetryConfig/Policy 配置输入；Task 创建时解析并冻结对应的有效配置快照。
 - `RecoveryPolicy` 是抽象接口，预算模式声明（例如 `manages_retry_budget`）是必需的抽象成员；未实现该成员的子类仍是抽象类，不能实例化。未实现/继承该接口的对象不能作为自定义策略配置；将非 `RecoveryPolicy` 对象直接传入 Session 或 Request 时，在同步校验阶段抛出 `TypeError`，不进入后台任务。该声明用于明确策略契约，不要求自定义策略的决策范围与 `DefaultRecoveryPolicy` 相同。
+- `recovery_policy` 参数只接受 DefaultRecoveryPolicy 的合法配置参数（用于创建默认策略）或实现 `RecoveryPolicy` 抽象接口的实例；同步参数校验遇到其他对象/类型时立即抛出 `TypeError`。抽象类未实现所需抽象成员时不能创建实例。Session 级配置若需供多个 Task 使用，必须通过独立工厂为各 Task 创建策略实例；不能共享同一个有状态实例。
 - 若注入自定义 Policy，它拥有自己的恢复决策；其决策范围不要求与 `DefaultRecoveryPolicy` 实际使用的候选集合相同。自定义 Policy 可选择默认实现不使用的已定义恢复动作/扩展决策，但每个动作仍须由 Scheduler 支持并通过安全不变量检查。DefaultRecoveryPolicy 的预算归一化不限制自定义 Policy 的决策范围；自定义 Policy 是否消费 RetryConfig 及其预算由该 Policy 的抽象接口声明及自身契约明确。
 - RecoveryPolicy 接收不可变事件和快照，以异步候选迭代器给出不可变恢复动作；不执行网络、文件、连接额度、退避或等待操作。
 - 每个 `decision_id` 全局唯一。候选被 Scheduler 接受并导致新请求时，该 ID 记录在新 Attempt 的请求因果元数据中；未接受的候选不产生 Attempt cause。
-- 保留独立的 `RecoveryActionAccepted` 与 `RecoveryScheduled` 事件。`RecoveryActionAccepted` 在候选通过安全校验、所需 lease 已取得且计划变更原子提交后触发，表示动作意图已被 Scheduler 接受；`RecoveryScheduled` 在该接受动作对应的恢复操作实际进入 Scheduler/AdmissionCoordinator 调度队列时触发。前者不保证后者一定发生：Task 可能在两事件之间取消或超时，或接受的动作本身无需创建请求。两事件都携带同一个 `decision_id`、动作类型和必要标量元数据，不携带 Reader、TempFile、lease 等活对象。
+- 保留独立的 `RecoveryActionAccepted` 与 `RecoveryScheduled` 事件。`RecoveryActionAccepted` 在 Scheduler 确认该决策当前可用、通过安全与状态校验时触发；`RecoveryScheduled` 在 Scheduler 开始执行该决策（而非仅将其放入队列）时触发。事件包含原决策的引用/`decision_id`、当前时间戳、动作类型，以及该决策新创建或发出的请求/Attempt 标识列表（无新请求时为空）；不得携带 Reader、TempFile、lease 等活对象。两事件的精确公共字段类型及对外 API 仍按 §6/`pendens.md` 收敛。
 - Scheduler 拒绝候选时继续读取当前迭代器。若没有其他活动 Attempt，则拒绝 `WaitForOtherAttempts` 并继续读取候选。
 - 对需要同一逻辑请求重试、恢复或替换的新请求，旧 Attempt 必须已经失败/关闭，或由 Scheduler 先主动取消并确认关闭，再将新请求加入准入队列；这些替代关系不允许旧、新 Attempt 并发悬挂。不同逻辑 Part 的独立请求可并发，具体分片请求的范围/计划关系仍由 Scheduler 验证。
 - RecoveryAction 候选只表示意图，不预留连接额度、不提交或修改 Part 范围。对于需要立即改变范围计划的动作，Scheduler 先取得所需 lease，再基于当前状态重新验证候选依赖的快照版本、Task 生命周期、Part generation、范围边界、seal offset、Range 能力/资源验证器及输出位置。条件仍成立才在单一原子点登记范围变更并绑定 lease；若状态变化则释放 lease、拒绝候选并重新求策。对已被接受的恢复请求，后续请求由准入队列等待 lease；同一逻辑请求的旧 Attempt 必须先失败/关闭或被主动取消确认后，才可排入替代 Attempt。单纯进度变化若不改变动作语义，可用最新状态重算候选参数后重新验证。
-- Policy 可自由访问外部服务；Policy 作者负责处理外部副作用、幂等性、补偿及取消后的状态。Scheduler 对一次 `decide` 施加统一策略决策超时；策略超时为 Task 级失败，不再调用同一 Policy 求策。达到 Task 总期限时仍以 Task deadline 终止语义为准。
-- 并发错误按 Task 级错误仲裁器最先观察到的失败作为主因，并据此决定恢复或终止；不可恢复错误仍不得被网络恢复覆盖。只有多个错误确实在同一仲裁时点同时触发、无法确定先后时，才以 `ExceptionGroup` 聚合这些错误并作为同一失败事件处理，不另设固定类别优先级。项目支持 Python 3.10，使用 `exceptiongroup` 回移包提供兼容实现；Python 3.11 及以上使用标准库 `ExceptionGroup`。
+- Policy 可自由访问外部服务；Policy 作者负责处理外部副作用、幂等性、补偿及取消后的状态。Scheduler 对一次 `decide` 施加统一策略决策超时；策略超时直接使 Task 失败，不再调用同一 Policy 求策。Policy 普通异常按之前约定包装为 `RecoveryPolicyError`，保留原始异常链并直接使 Task 失败；不回退到其他策略，也不把策略错误重新作为网络错误求策。达到 Task 总期限时仍以 Task deadline 终止语义为准。
+- 并发错误按 Task 级错误仲裁器最先观察到的失败作为主因，并据此决定恢复或终止；不可恢复错误仍不得被网络恢复覆盖。对确实同时发生、无法判定先后的多个异常（包括下载、输出和清理阶段可并发产生的异常），使用 `ExceptionGroup`/`BaseExceptionGroup` 聚合并保留各自异常链，不另设固定类别优先级。项目支持 Python 3.10，依赖 `exceptiongroup` 回移包；Python 3.11 及以上使用标准库实现。
 - Policy 普通异常包装为 `RecoveryPolicyError` 并直接导致 Task 失败，不把策略故障作为网络事件重新求策。若 Policy 自身取消而非收到 Task/Session/用户取消，作为策略错误失败；Task/Session/用户取消及 Task deadline 按各自终止原因传播，不包装为 `RecoveryPolicyError`。迭代器在动作排程、自然耗尽、异常、超时或取消后均显式关闭。
 - DefaultRecoveryPolicy 使用 RetryConfig 的恢复次数与停滞预算。自定义 Policy 的预算由其契约负责；Scheduler 仍强制 Task 总期限、用户取消、完整性错误和本地输出故障。
 - 恢复失败按 Task 整体失败处理：停止准入、取消/关闭其他活动 Attempt，并释放相关请求名额。
@@ -77,7 +80,8 @@
 ### 1.3.1 SchedulerConfig 与 Session 级资源约束
 
 - `SchedulerConfig` 完全属于单个 Task。Request 可以覆盖 Session 提供的任意 SchedulerConfig 字段，也可以直接提供自定义 Scheduler 类；若 Request 未指定则继承 Session 配置/工厂，缺省使用默认 Scheduler。Task 创建时解析并冻结最终 SchedulerConfig。
-- SchedulerConfig 只描述该 Task 的调度行为，不拥有跨 Task 的共享资源。凡需要跨多个 Request/Task 共同约束或协调的组件和配置，必须由 Session 提供并共享；例如域名级连接限额、Session 总连接限额，以及 AdmissionCoordinator 的 Manager 集合。Task Scheduler 申请资源时遵守 Session 管理器授予的 lease，Request 对 SchedulerConfig 的覆盖不能更改 Session 级上限或绕过共享 Manager。
+- SchedulerConfig 只描述该 Task 的调度行为，不拥有跨 Task 的共享资源。凡需要跨多个 Request/Task 共同约束或协调的组件和配置，必须由 Session 提供并共享；例如域名级连接限额、Session 总连接限额，以及 `AdmissionCoordinator` 的 Manager 集合。Request 对 SchedulerConfig 的覆盖不能更改 Session 级上限或绕过共享 Manager。
+- 按 Session 或域名共享的 `AdmissionCoordinator` Manager 由 Session 提供并共享；Request 可以调整单 Task Scheduler 行为，但不能替换、屏蔽或绕过这些共享 Manager。
 
 ### 1.4 普通 Part 与初始 GET 的恢复
 
@@ -119,7 +123,7 @@
 ### 2.2 Full-jitter 指数退避
 
 - 使用有上限的指数退避和 full jitter；配置中不使用 `jitter_ratio`。
-- 新 API 不保留旧 `retry_backoff` 字段或策略配置，不做兼容映射、归并或运行时读取；退避唯一由 `RetryConfig` 中的 RTT 参数表达，并由 Scheduler 执行。
+- 新 API 不保留旧 `retry_backoff` 字段或策略配置，不做兼容映射、归并或运行时读取；退避由 RetryConfig/resolved config 中的 RTT 参数表达，并由 Scheduler 执行。未显式给出的配置字段按配置归并规则继承；显式 `0`/`None` 是否关闭或禁用相应退避参数，必须由字段校验规则单独定义，不能作为“未提供”的标记。
 - 第 `n` 次恢复的 RTT 倍数上限为：
 
   ```text
@@ -162,10 +166,8 @@
 ## 3. Task 总期限
 
 - `total_timeout_seconds` 使用单调时钟。
-- Session 原子接受并登记 Task 入队时记录起点并启动 deadline；队列等待、AdmissionCoordinator 准入、Engine 执行槽、等待任一名额、RTT 节流、指数退避、策略决策、HTTP 请求和输出 `finish()` 均计入 Task 总期限。
-- Attempt timeout 和 RecoveryPolicy 决策 timeout 是总期限内的局部上限；有效 timeout 取局部上限与 Task 剩余期限的较小值，不能延长 Task 总期限。
-- deadline 到期时返回结构化 `TaskTimeout`，不再接受恢复动作或新准入；从准入队列移除请求，取消活动 Attempt，释放 leases，并按请求生命周期关闭相关流。Scheduler 停止新请求并对相关 TempFile 调用 `finish()` 或废弃；不向无 Task 状态的 PartCommitter 发送 abort。并发发生的 Attempt/Writer 错误作为 cause 或附加诊断，不覆盖 Task timeout 主因。
-- Task 超时或结束不调用 TempFileManager 的全局 `clean()`。正常完成的 TempFile 由 Scheduler 调用 `finish()`；异常/取消/废弃的 TempFile 由 Scheduler/生命周期所有者调用 `discard()`，之后由各 TempFile 按对应状态条件报告回收；Manager 执行相应清理。
+- Task deadline 从 Session 接受 Task 开始计时，到 `TempFileManager.clean()` 开始时结束；队列等待、AdmissionCoordinator 准入、Engine 执行槽、等待任一名额、RTT 节流、指数退避、策略决策、HTTP 请求和输出 `finish()` 均计入 Task 总期限。Attempt timeout 和 RecoveryPolicy 决策 timeout 是总期限内的局部上限；有效 timeout 取局部上限与 Task 剩余期限的较小值，不能延长 Task 总期限。
+- Task cleanup timeout 到期时记录 WARNING 并继续 Task `finish()`；不向 `TempFileManager.clean()` 注入内部 timeout，也不让 cleanup 超时覆盖 Task 结果。清理失败记录 WARNING 后略过。cleanup timeout 到期后仍未结束的 `clean()` 调用是否继续后台执行、以及终止 Task 后如何保持其生命周期，仍需在 `pendens.md` 明确。
 
 ## 4. TempFile 生命周期
 
@@ -174,7 +176,7 @@
 - 正常下载流程中，Scheduler 在对应 Part 写入结束后调用该 TempFile 的 `finish()`。`finish()` 立即返回，不等待 Reader 消费或物理删除；它标记不再写入并允许 Reader awaitable 兑现。
 - PartCommitter 持有已交付的 TempFile Reader；Reader 消费完成或被移出输出队列时，PartCommitter 关闭 Reader 并调用该 TempFile 的 `destroy()`。异常/取消路径由 Scheduler/生命周期所有者关闭写入流并调用 `discard()`，不要求未交付 Reader 经由 PartCommitter 关闭。
 - TempFile 以读取流状态是否已完成作为生命周期标记，终态由正常完成或丢弃两种路径之一确定。正常完成路径中，仅在 `finish()` 已调用（写入完成）、写入流已关闭、读取流已关闭且 `destroy()` 已调用后向 TempFileManager 报告可回收；Scheduler 调用 `finish()`，PartCommitter 在对应 Reader 被消费完成/摘下、关闭后调用 `destroy()`。异常/取消/废弃路径中，写入流关闭且 `discard()` 被调用后即可报告可回收；`discard()` 使未兑现 Reader 失败并禁止后续交付。两条路径互斥且状态转换/报告幂等。报告意味着 TempFile 已无其他引用或操作。
-- `TempFileManager` 只负责执行同步或异步资源清理，不决定 TempFile 的可回收时机。报告后立即清理即可；清理失败不影响下载 Task 的成功/失败结果，默认实现可忽略单次清理失败。最终 manager/session `clean()` 检查仍无法清理的资源时记录 WARNING 日志；不能因此覆盖 Task 主错误或改变已发布结果。
+- `TempFileManager` 只负责执行同步或异步资源清理，不决定 TempFile 的可回收时机。报告后立即清理即可；删除/清理失败记录 WARNING 并略过，不影响下载 Task 的成功/失败结果。Task 的 `clean(task_id)` 在所有终态都会调用，且在 Task `finish()` 前执行；`clean()` 自身不管理 timeout。最终 manager/session `clean()` 检查仍无法清理的资源时也记录 WARNING，不能覆盖 Task 主错误或改变已发布结果。
 - Task 和 Scheduler 不通过全局 `clean()` 决定单个 TempFile 的回收时机；资源可回收由上述状态条件决定，Manager 只执行清理。
 
 ## 5. 已定的输出与完整性约束
@@ -184,13 +186,13 @@
 - PartCommitter 在新 Reader 就绪以及活跃 Reader 完成时扫描就绪队列；扫描过程加锁。它比对 Part 起始偏移与当前 Writer position，选择连续可写的 Reader 并顺序写入 OutputWriter；不并行写入 Writer。若当前 Reader 暂无数据或没有连续可写 Reader，PartCommitter 不因等待某个 Reader 而阻塞队列/状态扫描；Reader 有新数据、完成或取消时再触发扫描。OutputWriter 的实际写入必须保持单调连续顺序：普通 Part 只有在其 start 等于当前 position 时才可写，写入调用不得交错。
 - PartCommitter 无 Task 状态，不提供 `finish()` 或 `abort()`，也不因 Task abort 主动取消所有 TempFile Awaitable。Scheduler 负责恢复流程：它调用 RetryPolicy，决定重试、拆分、完整重启或其他动作，再协调 Task、Part 和 TempFile。Scheduler 通过提交/取消 Awaitable 通知 PartCommitter；Awaitable 失败只会被移出待决队列，不反向触发 Scheduler 流程控制。
 - TempFile `finish()` 由 Scheduler 调用；取消/废弃 TempFile 时由其生命周期所有者调用 `discard()`。Reader 交付后由 PartCommitter 持有；正常读取完成或 Reader 被移出输出队列时，PartCommitter 关闭 Reader，再调用对应 TempFile 的 `destroy()`。异常路径由 Scheduler 关闭写入流并调用 `discard()`。PartCommitter 自身不控制 Task 终态。
-- 下载中摘要与下载完成后重读摘要是独立配置模式，各自有独立开关和算法列表。内建 File/BytesIO Writer 默认启用下载中 SHA-256。`hash_during_download` 除启停和算法列表外，提供 `fallback_to_hash_after_download` 选项，默认 True：某个下载中算法失败时，将该算法并入本 Task 的事后重读算法集合，尝试从完整目标重算；该行为不改变两种模式独立配置的原则，也不关闭原本启用的事后哈希。设为 False 时不自动并入。事后重算仅在目标完整、可读且稳定时进行；失败遵循 `hash_failure_is_fatal`。
+- 下载中摘要与下载完成后重读摘要是独立配置模式，各自有独立开关和算法列表。内建 File/BytesIO Writer 默认启用下载中 SHA-256。`hash_during_download` 除启停和算法列表外，提供 `fallback_to_hash_after_download` 选项，默认 True：某个下载中算法失败时，将失败算法集合并入本 Task 的事后重读算法集合，尝试从完整目标重算；该行为不改变两种模式独立配置的原则，也不关闭原本启用的事后哈希。设为 False 时不自动并入。事后重算仅在目标完整、可读且稳定时进行；失败遵循 `hash_failure_is_fatal`。
 - 所有多算法摘要结果统一为 `dict[str, str]`，键为规范化算法名，值为摘要字符串；单算法结果也是该映射中的一个条目。无有效摘要的算法不出现在映射中，不能以空字符串伪装有效结果。内建 Writer 与自定义 Writer 均遵循此结果形状；自定义 Writer 的摘要能力采用 `get_hashes(algorithms) -> Awaitable[dict[str, str]]`，由返回映射表达零个、一个或多个成功结果。自定义 Writer 不接入库内同步 Tee；显式请求摘要时，按其异步摘要能力或事后可读能力计算。
 - 哈希失败默认不使下载失败，失败算法在结果映射中缺省；可显式配置为 fatal。下载中哈希失败触发事后 fallback 时，成功算法的结果保留，失败算法仅在事后重算成功后才加入结果映射。
 - 最终目标写入是任务成功的必要条件。真实目标 Writer 写入失败、flush/close 失败或无法确认实际接受量时，立即使 Task 失败，不以哈希降级、重试或 staging 成功路径掩盖；只有明确确认被目标接受的字节才推进 position、进度及对应哈希输入，失败后不得回退或重放已写部分。
 - 自定义外部 Writer 默认由 Task 持有并关闭；`close` 可为 bool（所有终态统一）或部分 TypedDict，分别配置 `success`、`failure`、`cancelled`，默认 True。从调用方当前游标写入，不 seek/truncate；任务活动期间调用方不应并发访问。
-- `FileOutputWriter` 默认直接以 `wb` 打开最终目标；若目标无法打开或写入失败，Task 失败。overwrite 不是 Request/输出策略的控制项；不做存在性预检或替换语义抽象，`wb` 的截断/覆盖行为即默认行为。
-- Staging 是可选配置，默认关闭；可单独指定 staging 临时存放位置。启用时先输出到配置的 staging 目标，完成后发布至最终目标；staging 打开、写入或发布失败均使 Task 失败。此设计不规定底层移动/替换实现、跨卷行为或原子性保证。
+- `FileOutputWriter` 默认直接以 `wb` 打开最终目标；若目标无法以 `wb` 打开或写入失败，Task 失败。不提供 `overwrite` 配置，也不做额外的存在性预检。
+- Staging 是可选配置，默认关闭。启用时可传 `True` 让库在目标附近自动选择 staging 路径，自动路径使用递增序号后缀避开已存在的 staging 文件；也可手动指定 staging 路径，此时直接以 `wb` 打开，不执行 overwrite 检查，不能打开则抛错。下载完成后将 staging 文件 rename/move 到最终路径；若启用了下载后哈希，必须在 move 完成后基于最终 Path 计算。`overwrite` 不是公开配置项；目标路径已有文件时 rename/move 的平台行为及失败语义仍需明确。
 - 默认资源一致性校验优先核对可用的强 ETag 或 Last-Modified；两者均不可用时只核对总长度，并明确可能混拼同长度不同版本内容。严格模式在验证器不可用时维护独立的 SHA-256 增量状态；恢复 GET 跳过既有前缀时计算并比较其 SHA-256，不能证明一致即失败。该哈希独立于最终文件摘要。
 - 并发错误由 Task 级错误仲裁器按最先观察到者作为主因并据此恢复或终止；只有多个错误在同一仲裁时点确实同时触发、无法确定先后时，才用 `ExceptionGroup` 聚合并作为同一失败事件处理，不设固定类别优先级。Python 3.10 使用 `exceptiongroup` 回移包，Python 3.11 及以上使用标准库实现。
 
